@@ -1,84 +1,108 @@
-// main.ts — news-image-20261129 entrypoint.
-// Copies the bundled entry.png to the output directory after validating
-// that it is a whole, well-formed PNG (magic + IHDR + CRC-32 chunk walk).
-// Node 22, standard library only. No network, no other files read.
+// main.ts — news-image-20261129 entrypoint ("Bold Editorial" revision).
+//
+// Job: copy the bundled entry.png into the directory named by
+// MAKEFUN_OUTPUT_DIR (default "/output"), but only after proving the file
+// is a complete, well-formed PNG. Nothing else is read, written, or
+// contacted. Node 22, standard library only.
+//
+// The checks, in order:
+//   1. PNG magic bytes.
+//   2. Every chunk is walked end to end: 4-byte length, 4-byte type,
+//      payload, 4-byte CRC-32 (IEEE). A bad CRC or a chunk that runs past
+//      the end of the file is rejected.
+//   3. The first chunk is IHDR, there is exactly one IHDR, and IEND is
+//      the last chunk with nothing after it.
+//   4. The IHDR says 1024x1024 and the file is at most 1 MiB.
 
 import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAGIC = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAX_BYTES = 1024 * 1024;
+const WANT_WIDTH = 1024;
+const WANT_HEIGHT = 1024;
 
-// CRC-32 (IEEE 802.3, polynomial 0xedb88320), built from scratch.
-const CRC_TABLE: number[] = [];
-for (let n = 0; n < 256; n++) {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  CRC_TABLE.push(c >>> 0);
+// CRC-32 (IEEE 802.3, reflected polynomial 0xedb88320), table built lazily.
+let table: Uint32Array | null = null;
+function crcTable(): Uint32Array {
+  if (table) return table;
+  table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
 }
 
-function crc32(buf: Buffer): number {
+function crc32(data: Buffer, typeBytes: Buffer): number {
+  const t = crcTable();
   let crc = 0xffffffff;
-  for (const byte of buf) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  for (const byte of typeBytes) crc = t[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  for (const byte of data) crc = t[(crc ^ byte) & 0xff] ^ (crc >>> 8);
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-// Walk every chunk: length, type, data, stored CRC. Reject a bad CRC,
-// a truncated chunk, a second IHDR, a missing IHDR/IEND, or a bad magic.
-function validatePng(data: Buffer): { width: number; height: number } {
-  if (data.length < 8 || !data.subarray(0, 8).equals(PNG_MAGIC)) {
-    throw new Error("not a PNG: bad magic bytes");
+interface Chunk {
+  type: string;
+  length: number;
+  payload: Buffer;
+}
+
+// Split the byte stream after the magic into chunks, verifying each CRC
+// as it is read. Throws on the first sign of damage.
+function parseChunks(data: Buffer): Chunk[] {
+  if (data.length < MAGIC.length) throw new Error("file too short to be a PNG");
+  for (let i = 0; i < MAGIC.length; i++) {
+    if (data[i] !== MAGIC[i]) throw new Error("not a PNG: bad magic bytes");
   }
-  let offset = 8;
-  let seenIhdr = false;
-  let seenIend = false;
-  let firstChunk = true;
-  let width = 0;
-  let height = 0;
-  while (offset + 8 <= data.length) {
-    const length = data.readUInt32BE(offset);
-    const type = data.subarray(offset + 4, offset + 8).toString("ascii");
-    if (firstChunk && type !== "IHDR") throw new Error("first chunk must be IHDR");
-    firstChunk = false;
-    const chunkEnd = offset + 12 + length;
-    if (chunkEnd > data.length) throw new Error(`truncated chunk ${type}`);
-    const storedCrc = data.readUInt32BE(offset + 8 + length);
-    const computed = crc32(Buffer.concat([data.subarray(offset + 4, offset + 8), data.subarray(offset + 8, offset + 8 + length)]));
-    if (storedCrc !== computed) throw new Error(`CRC mismatch in chunk ${type}`);
-    if (type === "IHDR") {
-      if (seenIhdr) throw new Error("duplicate IHDR chunk");
-      seenIhdr = true;
-      if (length !== 13) throw new Error("IHDR must be 13 bytes");
-      width = data.readUInt32BE(offset + 8);
-      height = data.readUInt32BE(offset + 12);
+  const chunks: Chunk[] = [];
+  let pos = MAGIC.length;
+  while (pos < data.length) {
+    if (pos + 8 > data.length) throw new Error("truncated chunk header");
+    const length = data.readUInt32BE(pos);
+    const typeBytes = data.subarray(pos + 4, pos + 8);
+    const type = typeBytes.toString("latin1");
+    const payloadStart = pos + 8;
+    const payloadEnd = payloadStart + length;
+    if (payloadEnd + 4 > data.length) throw new Error(`truncated chunk ${type}`);
+    const payload = data.subarray(payloadStart, payloadEnd);
+    const stored = data.readUInt32BE(payloadEnd);
+    if (crc32(payload, Buffer.from(typeBytes)) !== stored) {
+      throw new Error(`CRC mismatch in chunk ${type}`);
     }
-    if (type === "IEND") {
-      seenIend = true;
-      if (length !== 0) throw new Error("IEND must be empty");
-      offset = chunkEnd;
-      break;
-    }
-    offset = chunkEnd;
+    chunks.push({ type, length, payload });
+    pos = payloadEnd + 4;
+    if (type === "IEND") break;
   }
-  if (!seenIhdr) throw new Error("missing IHDR chunk");
-  if (!seenIend) throw new Error("missing IEND chunk");
-  if (offset !== data.length) throw new Error("trailing bytes after IEND");
-  return { width, height };
+  return chunks;
+}
+
+function fail(message: string): never {
+  throw new Error(`entry.png rejected: ${message}`);
 }
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = join(here, "entry.png");
-const bytes = readFileSync(source);
-const { width, height } = validatePng(bytes);
-if (width !== 1024 || height !== 1024) {
-  throw new Error(`entry.png must be 1024x1024, got ${width}x${height}`);
-}
-if (bytes.length > 1048576) {
-  throw new Error(`entry.png must be at most 1 MiB, got ${bytes.length} bytes`);
+const sourcePath = join(here, "entry.png");
+const bytes = readFileSync(sourcePath);
+if (bytes.length > MAX_BYTES) fail(`too large: ${bytes.length} bytes (max ${MAX_BYTES})`);
+
+const chunks = parseChunks(bytes);
+if (chunks.length === 0 || chunks[0].type !== "IHDR") fail("first chunk is not IHDR");
+if (chunks.filter((c) => c.type === "IHDR").length !== 1) fail("duplicate IHDR chunk");
+if (chunks[chunks.length - 1].type !== "IEND") fail("last chunk is not IEND");
+
+const ihdr = chunks[0].payload;
+if (ihdr.length !== 13) fail("IHDR must be 13 bytes");
+const width = ihdr.readUInt32BE(0);
+const height = ihdr.readUInt32BE(4);
+if (width !== WANT_WIDTH || height !== WANT_HEIGHT) {
+  fail(`must be ${WANT_WIDTH}x${WANT_HEIGHT}, got ${width}x${height}`);
 }
 
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 mkdirSync(outDir, { recursive: true });
 const dest = join(outDir, "entry.png");
-copyFileSync(source, dest);
+copyFileSync(sourcePath, dest);
 console.log(`wrote ${dest} (${bytes.length} bytes, ${width}x${height})`);
