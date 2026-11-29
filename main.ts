@@ -12,7 +12,8 @@
 //      the end of the file is rejected.
 //   3. The first chunk is IHDR, there is exactly one IHDR, and IEND is
 //      the last chunk with nothing after it.
-//   4. The IHDR says 1024x1024 and the file is at most 1 MiB.
+//   4. The IHDR says 1024x1024, is 8-bit RGB/RGBA, and the file is at most
+//      1 MiB; at least one IDAT chunk must carry the image data.
 
 import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -100,6 +101,18 @@ const height = ihdr.readUInt32BE(4);
 if (width !== WANT_WIDTH || height !== WANT_HEIGHT) {
   fail(`must be ${WANT_WIDTH}x${WANT_HEIGHT}, got ${width}x${height}`);
 }
+
+// IHDR bytes 8-9 are bit depth and colour type: this entry is 8-bit RGB
+// (type 2) or RGBA (type 6). Reject palette/greyscale/16-bit files, which
+// the grader may not read the same way, and require at least one IDAT
+// chunk carrying the image data.
+const bitDepth = ihdr[8];
+const colorType = ihdr[9];
+if (bitDepth !== 8) fail(`bit depth must be 8, got ${bitDepth}`);
+if (colorType !== 2 && colorType !== 6) {
+  fail(`colour type must be 2 (RGB) or 6 (RGBA), got ${colorType}`);
+}
+if (!chunks.some((c) => c.type === "IDAT")) fail("no IDAT chunk (no image data)");
 
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 mkdirSync(outDir, { recursive: true });
